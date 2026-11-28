@@ -62,6 +62,11 @@
 //! assert_eq!((l, r), (3, 0)); // the left end hogged everything
 //! ```
 //!
+//! One-byte patterns take a word-at-a-time scan instead of one
+//! `strip_suffix` call per layer; both-ends receipts are solved in
+//! closed form over those two runs. Long patterns keep the one-peel-per
+//! call ladder, which is asymptotically optimal for them.
+//!
 //! Pick by shape, not by taste:
 //!
 //! * The ends **must match** (quotes, brackets, "wrapped in `pat`") →
@@ -147,6 +152,18 @@
 //!
 //! The crate is `#![no_std]` with zero dependencies; everything lives in
 //! `core`.
+//!
+//! # Performance
+//!
+//! A one-byte pattern (any [`char`] outside the multibyte ranges, and any
+//! one-byte `&str`) is peeled by scanning raw bytes a machine word at a
+//! time instead of calling [`str::strip_suffix`] once per layer, and the
+//! both-ends methods solve for the receipt in closed form instead of
+//! looping. Longer patterns take one [`str::strip_suffix`] /
+//! [`str::strip_prefix`] per layer, which is asymptotically optimal — every
+//! byte a peel claims as a match has to be read. Both routes are
+//! differentially tested against each other, so the byte paths are an
+//! implementation detail, never an observable difference.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -172,29 +189,277 @@ pub trait Pat: sealed::Sealed {
     /// One `str::strip_prefix` step.
     #[doc(hidden)]
     fn cut_prefix<'a>(&self, s: &'a str) -> Option<&'a str>;
+    /// The pattern as a single ASCII byte, if it is exactly one byte long.
+    ///
+    /// Such a pattern can be peeled by scanning raw bytes instead of calling
+    /// [`Pat::cut_suffix`] / [`Pat::cut_prefix`] once per layer. Every
+    /// one-byte UTF-8 sequence is ASCII, and an ASCII byte never occurs
+    /// inside a multi-byte sequence, so every position adjacent to a run of
+    /// this byte is a `char` boundary.
+    #[doc(hidden)]
+    fn single_byte(&self) -> Option<u8>;
 }
 
 impl Pat for char {
+    #[inline]
     fn pat_len(&self) -> usize {
         self.len_utf8()
     }
+    #[inline]
     fn cut_suffix<'a>(&self, s: &'a str) -> Option<&'a str> {
         s.strip_suffix(*self)
     }
+    #[inline]
     fn cut_prefix<'a>(&self, s: &'a str) -> Option<&'a str> {
         s.strip_prefix(*self)
+    }
+    #[inline]
+    fn single_byte(&self) -> Option<u8> {
+        if self.len_utf8() == 1 {
+            Some(*self as u8)
+        } else {
+            None
+        }
     }
 }
 
-impl<'p> Pat for &'p str {
+impl Pat for &str {
+    #[inline]
     fn pat_len(&self) -> usize {
         self.len()
     }
+    #[inline]
     fn cut_suffix<'a>(&self, s: &'a str) -> Option<&'a str> {
         s.strip_suffix(*self)
     }
+    #[inline]
     fn cut_prefix<'a>(&self, s: &'a str) -> Option<&'a str> {
         s.strip_prefix(*self)
+    }
+    #[inline]
+    fn single_byte(&self) -> Option<u8> {
+        if self.len() == 1 {
+            Some(self.as_bytes()[0])
+        } else {
+            None
+        }
+    }
+}
+
+/// Byte-oriented scanning primitives for single-byte patterns.
+///
+/// Only reached when [`Pat::single_byte`] returned [`Some`], which means the
+/// pattern is one ASCII byte and therefore a whole `char` at every position
+/// it occurs. [`same_word`] compares a machine word against the byte
+/// broadcast across a whole word, so a run is counted eight bytes (on a
+/// 64-bit target) per compare, with a scalar tail for the boundary word.
+mod scan {
+    use core::mem::size_of;
+
+    const WORD: usize = size_of::<usize>();
+
+    /// `true` if every byte of `chunk` equals `b`.
+    #[inline]
+    fn all_bytes_eq(chunk: &[u8], b: u8) -> bool {
+        let mut word = [0u8; WORD];
+        word.copy_from_slice(chunk);
+        usize::from_ne_bytes(word) == usize::from_ne_bytes([b; WORD])
+    }
+
+    /// Number of trailing bytes equal to `b`.
+    #[inline]
+    pub fn trailing_run(bytes: &[u8], b: u8) -> usize {
+        let mut n = 0;
+        let mut chunks = bytes.rchunks_exact(WORD);
+        for chunk in &mut chunks {
+            if !all_bytes_eq(chunk, b) {
+                // the last non-`b` byte is inside this word: finish scalar
+                return n + chunk.iter().rev().take_while(|&&c| c == b).count();
+            }
+            n += WORD;
+        }
+        n + chunks.remainder().iter().rev().take_while(|&&c| c == b).count()
+    }
+
+    /// Number of leading bytes equal to `b`.
+    #[inline]
+    pub fn leading_run(bytes: &[u8], b: u8) -> usize {
+        let mut n = 0;
+        let mut chunks = bytes.chunks_exact(WORD);
+        for chunk in &mut chunks {
+            if !all_bytes_eq(chunk, b) {
+                return n + chunk.iter().take_while(|&&c| c == b).count();
+            }
+            n += WORD;
+        }
+        n + chunks.remainder().iter().take_while(|&&c| c == b).count()
+    }
+}
+
+/// The reference implementations: one peel per [`Pat::cut_suffix`] /
+/// [`Pat::cut_prefix`] call.
+///
+/// Production code takes these paths whenever the pattern is longer than one
+/// byte (or is a one-byte `&str`, which the byte paths also handle). They are
+/// kept as free functions so the tests can run them side by side with the
+/// byte paths on the same inputs — see `fast_paths_agree_with_the_ladder`.
+mod general {
+    use super::{Pat, Sides};
+
+    /// Empty patterns never count as a repeat, so this is usually a no-op.
+    #[inline]
+    fn is_empty<P: Pat>(pat: &P) -> bool {
+        pat.pat_len() == 0
+    }
+
+    #[inline]
+    pub fn trailing_repeats<P: Pat>(s: &str, pat: P) -> usize {
+        if is_empty(&pat) {
+            return 0;
+        }
+        let mut rest = s;
+        let mut n = 0;
+        while let Some(stripped) = pat.cut_suffix(rest) {
+            rest = stripped;
+            n += 1;
+        }
+        n
+    }
+
+    #[inline]
+    pub fn strip_trailing_repeats<P: Pat>(s: &str, pat: P, max: usize) -> (&str, usize) {
+        if is_empty(&pat) {
+            return (s, 0);
+        }
+        let mut rest = s;
+        let mut removed = 0;
+        while removed < max {
+            match pat.cut_suffix(rest) {
+                Some(stripped) => {
+                    rest = stripped;
+                    removed += 1;
+                }
+                None => break,
+            }
+        }
+        (rest, removed)
+    }
+
+    #[inline]
+    pub fn strip_suffix_n<P: Pat>(s: &str, pat: P, n: usize) -> Option<&str> {
+        if is_empty(&pat) {
+            return if n == 0 { Some(s) } else { None };
+        }
+        let mut rest = s;
+        for _ in 0..n {
+            rest = pat.cut_suffix(rest)?;
+        }
+        Some(rest)
+    }
+
+    #[inline]
+    pub fn leading_repeats<P: Pat>(s: &str, pat: P) -> usize {
+        if is_empty(&pat) {
+            return 0;
+        }
+        let mut rest = s;
+        let mut n = 0;
+        while let Some(stripped) = pat.cut_prefix(rest) {
+            rest = stripped;
+            n += 1;
+        }
+        n
+    }
+
+    #[inline]
+    pub fn strip_leading_repeats<P: Pat>(s: &str, pat: P, max: usize) -> (&str, usize) {
+        if is_empty(&pat) {
+            return (s, 0);
+        }
+        let mut rest = s;
+        let mut removed = 0;
+        while removed < max {
+            match pat.cut_prefix(rest) {
+                Some(stripped) => {
+                    rest = stripped;
+                    removed += 1;
+                }
+                None => break,
+            }
+        }
+        (rest, removed)
+    }
+
+    #[inline]
+    pub fn strip_prefix_n<P: Pat>(s: &str, pat: P, n: usize) -> Option<&str> {
+        if is_empty(&pat) {
+            return if n == 0 { Some(s) } else { None };
+        }
+        let mut rest = s;
+        for _ in 0..n {
+            rest = pat.cut_prefix(rest)?;
+        }
+        Some(rest)
+    }
+
+    #[inline]
+    pub fn strip_both_ends<P: Pat>(s: &str, pat: P, max_each: usize) -> (&str, Sides) {
+        if is_empty(&pat) {
+            return (s, Sides::default());
+        }
+        let (mut rest, mut left, mut right) = (s, 0, 0);
+        // A refusal is permanent: stripping only shortens the string, so an
+        // end that failed once can never succeed later. Remember it instead
+        // of re-attempting the cut every round.
+        let (mut left_done, mut right_done) = (false, false);
+        loop {
+            let mut progressed = false;
+            if !left_done && left < max_each {
+                match pat.cut_prefix(rest) {
+                    Some(next) => {
+                        rest = next;
+                        left += 1;
+                        progressed = true;
+                    }
+                    None => left_done = true,
+                }
+            }
+            if !right_done && right < max_each {
+                match pat.cut_suffix(rest) {
+                    Some(next) => {
+                        rest = next;
+                        right += 1;
+                        progressed = true;
+                    }
+                    None => right_done = true,
+                }
+            }
+            if !progressed || (left >= max_each && right >= max_each) {
+                break;
+            }
+        }
+        (rest, Sides::new(left, right))
+    }
+
+    #[inline]
+    pub fn strip_both_ends_symmetric<P: Pat>(s: &str, pat: P, max_each: usize) -> (&str, usize) {
+        if is_empty(&pat) {
+            return (s, 0);
+        }
+        let mut rest = s;
+        let mut k = 0;
+        while k < max_each {
+            // a round counts only if BOTH ends peel; `and_then` rolls the
+            // round back when the right end refuses after the left ate
+            match pat.cut_prefix(rest).and_then(|mid| pat.cut_suffix(mid)) {
+                Some(next) => {
+                    rest = next;
+                    k += 1;
+                }
+                None => break,
+            }
+        }
+        (rest, k)
     }
 }
 
@@ -205,6 +470,11 @@ impl<'p> Pat for &'p str {
 /// remain meaningful for right-to-left scripts. Prefer the aggregate
 /// helpers ([`Sides::total`], [`Sides::is_balanced`]) over field
 /// arithmetic when the individual values are not needed.
+///
+/// The derived [`Ord`] is plain lexicographic `(left, right)` order, kept
+/// for `BTreeMap` keys and sorting. It carries no domain meaning — a
+/// receipt is not "greater" than another by size; compare
+/// [`Sides::total`] for that.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[must_use = "the per-side counts are the point of this receipt"]
 pub struct Sides {
@@ -217,7 +487,7 @@ pub struct Sides {
 impl Sides {
     /// A receipt for `left` start-strips and `right` end-strips.
     #[inline]
-    #[must_use]
+    #[must_use = "a receipt that is built and dropped did no work"]
     pub const fn new(left: usize, right: usize) -> Self {
         Self { left, right }
     }
@@ -247,12 +517,14 @@ impl Sides {
 }
 
 impl From<(usize, usize)> for Sides {
+    #[inline]
     fn from((left, right): (usize, usize)) -> Self {
         Self { left, right }
     }
 }
 
 impl From<Sides> for (usize, usize) {
+    #[inline]
     fn from(s: Sides) -> Self {
         (s.left, s.right)
     }
@@ -304,6 +576,7 @@ pub trait PeelExt: sealed::Sealed {
     /// assert_eq!(".?;,".strip_trailing_repeats('!', 3), (".?;,", 0));
     /// assert_eq!(".?;,!!".strip_trailing_repeats('!', 0), (".?;,!!", 0));
     /// ```
+    #[must_use = "the returned `(rest, removed)` receipt is the result"]
     fn strip_trailing_repeats<P: Pat>(&self, pat: P, max: usize) -> (&str, usize);
 
     /// Peels `pat` off the **end** of `self` exactly `n` times; [`None`] if
@@ -318,6 +591,7 @@ pub trait PeelExt: sealed::Sealed {
     /// assert_eq!(".?;,!!".strip_suffix_n('!', 3), None);
     /// assert_eq!(".?;,".strip_suffix_n('!', 0), Some(".?;,"));
     /// ```
+    #[must_use = "the stripped string is the result; a discarded `Some` is a lost slice"]
     fn strip_suffix_n<P: Pat>(&self, pat: P, n: usize) -> Option<&str>;
 
     /// Counts how many times `pat` occurs in a row at the **start** of
@@ -348,6 +622,7 @@ pub trait PeelExt: sealed::Sealed {
     /// assert_eq!("!!!abc".strip_leading_repeats('!', usize::MAX), ("abc", 3));
     /// assert_eq!("abc".strip_leading_repeats('!', 2), ("abc", 0));
     /// ```
+    #[must_use = "the returned `(rest, removed)` receipt is the result"]
     fn strip_leading_repeats<P: Pat>(&self, pat: P, max: usize) -> (&str, usize);
 
     /// Peels `pat` off the **start** of `self` exactly `n` times; [`None`]
@@ -361,11 +636,14 @@ pub trait PeelExt: sealed::Sealed {
     /// assert_eq!("!!!abc".strip_prefix_n('!', 3), Some("abc"));
     /// assert_eq!("!!abc".strip_prefix_n('!', 3), None);
     /// ```
+    #[must_use = "the stripped string is the result; a discarded `Some` is a lost slice"]
     fn strip_prefix_n<P: Pat>(&self, pat: P, n: usize) -> Option<&str>;
 
     /// Peels `pat` off **both ends** of `self`, hand-over-hand: each round
-    /// takes one layer from the left end, then one from the right end, and
-    /// stops when an end refuses or either side has reached `max_each`.
+    /// takes one layer from the left end, then one from the right end, for
+    /// as long as that end has neither refused nor reached its own cap. It
+    /// stops when neither end can peel. A refusal stops only *that* end —
+    /// the other continues alone up to its own cap.
     ///
     /// Returns the remaining string and a [`Sides`] receipt counting the
     /// strips performed on each end. See
@@ -388,7 +666,11 @@ pub trait PeelExt: sealed::Sealed {
     ///
     /// // caps are per-side
     /// assert_eq!("!!!!!".strip_both_ends('!', 2), ("!", Sides::new(2, 2)));
+    ///
+    /// // `&str` patterns peel whole pattern-lengths off each end
+    /// assert_eq!("abXab".strip_both_ends("ab", usize::MAX), ("X", Sides::new(1, 1)));
     /// ```
+    #[must_use = "the returned `(rest, removed)` receipt is the result"]
     fn strip_both_ends<P: Pat>(&self, pat: P, max_each: usize) -> (&str, Sides);
 
     /// Peels the **same number** of layers from each end: a round counts
@@ -414,154 +696,159 @@ pub trait PeelExt: sealed::Sealed {
     ///
     /// // an unbalanced wrapper is refused entirely (k = 0)
     /// assert_eq!("!hi".strip_both_ends_symmetric('!', usize::MAX), ("!hi", 0));
+    ///
+    /// // `&str` patterns: `k` layers of the pattern per side, lockstep
+    /// assert_eq!("abab".strip_both_ends_symmetric("ab", usize::MAX), ("", 1));
     /// ```
+    #[must_use = "the returned `(rest, removed)` receipt is the result"]
     fn strip_both_ends_symmetric<P: Pat>(&self, pat: P, max_each: usize) -> (&str, usize);
 }
 
 impl PeelExt for str {
+    #[inline]
     fn trailing_repeats<P: Pat>(&self, pat: P) -> usize {
-        if pat.pat_len() == 0 {
-            return 0; // an empty pattern would match forever
+        match pat.single_byte() {
+            Some(b) => scan::trailing_run(self.as_bytes(), b),
+            None => general::trailing_repeats(self, pat),
         }
-        let mut rest = self;
-        let mut n = 0;
-        while let Some(stripped) = pat.cut_suffix(rest) {
-            rest = stripped;
-            n += 1;
-        }
-        n
     }
 
+    #[inline]
     fn strip_trailing_repeats<P: Pat>(&self, pat: P, max: usize) -> (&str, usize) {
-        if pat.pat_len() == 0 {
-            return (self, 0);
-        }
-        let mut rest = self;
-        let mut removed = 0;
-        while removed < max {
-            match pat.cut_suffix(rest) {
-                Some(stripped) => {
-                    rest = stripped;
-                    removed += 1;
-                }
-                None => break,
+        // only read by `debug_assert!`
+        let _pat_len = pat.pat_len();
+        let len = self.len();
+        let (rest, removed) = match pat.single_byte() {
+            Some(b) => {
+                let removed = scan::trailing_run(self.as_bytes(), b).min(max);
+                (&self[..len - removed], removed)
             }
-        }
+            None => general::strip_trailing_repeats(self, pat, max),
+        };
+        debug_assert_eq!(len, rest.len() + removed * _pat_len);
         (rest, removed)
     }
 
+    #[inline]
     fn strip_suffix_n<P: Pat>(&self, pat: P, n: usize) -> Option<&str> {
-        if pat.pat_len() == 0 {
-            // empty patterns never count as a repeat
-            return if n == 0 { Some(self) } else { None };
-        }
-        let mut rest = self;
-        for _ in 0..n {
-            rest = match pat.cut_suffix(rest) {
-                Some(stripped) => stripped,
-                None => return None,
-            };
-        }
-        Some(rest)
-    }
-
-    fn leading_repeats<P: Pat>(&self, pat: P) -> usize {
-        if pat.pat_len() == 0 {
-            return 0;
-        }
-        let mut rest = self;
-        let mut n = 0;
-        while let Some(stripped) = pat.cut_prefix(rest) {
-            rest = stripped;
-            n += 1;
-        }
-        n
-    }
-
-    fn strip_leading_repeats<P: Pat>(&self, pat: P, max: usize) -> (&str, usize) {
-        if pat.pat_len() == 0 {
-            return (self, 0);
-        }
-        let mut rest = self;
-        let mut removed = 0;
-        while removed < max {
-            match pat.cut_prefix(rest) {
-                Some(stripped) => {
-                    rest = stripped;
-                    removed += 1;
+        // only read by `debug_assert!`
+        let _pat_len = pat.pat_len();
+        let out = match pat.single_byte() {
+            Some(b) => {
+                if scan::trailing_run(self.as_bytes(), b) >= n {
+                    Some(&self[..self.len() - n])
+                } else {
+                    None
                 }
-                None => break,
             }
+            None => general::strip_suffix_n(self, pat, n),
+        };
+        if let Some(rest) = out {
+            debug_assert_eq!(self.len(), rest.len() + n * _pat_len);
         }
+        out
+    }
+
+    #[inline]
+    fn leading_repeats<P: Pat>(&self, pat: P) -> usize {
+        match pat.single_byte() {
+            Some(b) => scan::leading_run(self.as_bytes(), b),
+            None => general::leading_repeats(self, pat),
+        }
+    }
+
+    #[inline]
+    fn strip_leading_repeats<P: Pat>(&self, pat: P, max: usize) -> (&str, usize) {
+        // only read by `debug_assert!`
+        let _pat_len = pat.pat_len();
+        let len = self.len();
+        let (rest, removed) = match pat.single_byte() {
+            Some(b) => {
+                let removed = scan::leading_run(self.as_bytes(), b).min(max);
+                (&self[removed..], removed)
+            }
+            None => general::strip_leading_repeats(self, pat, max),
+        };
+        debug_assert_eq!(len, rest.len() + removed * _pat_len);
         (rest, removed)
     }
 
+    #[inline]
     fn strip_prefix_n<P: Pat>(&self, pat: P, n: usize) -> Option<&str> {
-        if pat.pat_len() == 0 {
-            return if n == 0 { Some(self) } else { None };
+        // only read by `debug_assert!`
+        let _pat_len = pat.pat_len();
+        let out = match pat.single_byte() {
+            Some(b) => {
+                if scan::leading_run(self.as_bytes(), b) >= n {
+                    Some(&self[n..])
+                } else {
+                    None
+                }
+            }
+            None => general::strip_prefix_n(self, pat, n),
+        };
+        if let Some(rest) = out {
+            debug_assert_eq!(self.len(), rest.len() + n * _pat_len);
         }
-        let mut rest = self;
-        for _ in 0..n {
-            rest = match pat.cut_prefix(rest) {
-                Some(stripped) => stripped,
-                None => return None,
-            };
-        }
-        Some(rest)
+        out
     }
 
+    #[inline]
     fn strip_both_ends<P: Pat>(&self, pat: P, max_each: usize) -> (&str, Sides) {
-        if pat.pat_len() == 0 {
-            return (self, Sides::default()); // an empty pattern would match forever
-        }
-        let (mut rest, mut left, mut right) = (self, 0, 0);
-        loop {
-            let mut progressed = false;
-            if left < max_each {
-                if let Some(next) = pat.cut_prefix(rest) {
-                    rest = next;
-                    left += 1;
-                    progressed = true;
-                }
+        // only read by `debug_assert!`
+        let _pat_len = pat.pat_len();
+        let len = self.len();
+        let (rest, sides) = match pat.single_byte() {
+            Some(b) => {
+                let bytes = self.as_bytes();
+                let lead = scan::leading_run(bytes, b);
+                let trail = scan::trailing_run(bytes, b);
+                // `lead == len` means the whole string is the pattern, so the
+                // two runs are the same run and the sides compete for it.
+                // Otherwise the runs are separated by a non-pattern byte and
+                // each side simply saturates its own run, capped per side.
+                let (left, right) = if lead == len {
+                    let left = max_each.min((len + 1) / 2); // left peels first
+                    (left, max_each.min(len - left))
+                } else {
+                    (max_each.min(lead), max_each.min(trail))
+                };
+                (&self[left..len - right], Sides::new(left, right))
             }
-            if right < max_each {
-                if let Some(next) = pat.cut_suffix(rest) {
-                    rest = next;
-                    right += 1;
-                    progressed = true;
-                }
-            }
-            if !progressed || (left >= max_each && right >= max_each) {
-                break;
-            }
-        }
-        (rest, Sides::new(left, right))
+            None => general::strip_both_ends(self, pat, max_each),
+        };
+        debug_assert_eq!(len, rest.len() + sides.total() * _pat_len);
+        (rest, sides)
     }
 
+    #[inline]
     fn strip_both_ends_symmetric<P: Pat>(&self, pat: P, max_each: usize) -> (&str, usize) {
-        if pat.pat_len() == 0 {
-            return (self, 0);
-        }
-        let mut rest = self;
-        let mut k = 0;
-        while k < max_each {
-            // a round counts only if BOTH ends peel; `and_then` rolls the
-            // round back when the right end refuses after the left ate
-            match pat.cut_prefix(rest).and_then(|mid| pat.cut_suffix(mid)) {
-                Some(next) => {
-                    rest = next;
-                    k += 1;
-                }
-                None => break,
+        // only read by `debug_assert!`
+        let _pat_len = pat.pat_len();
+        let len = self.len();
+        let (rest, k) = match pat.single_byte() {
+            Some(b) => {
+                let bytes = self.as_bytes();
+                let lead = scan::leading_run(bytes, b);
+                let trail = scan::trailing_run(bytes, b);
+                // all-pattern input: every round eats two layers from one run
+                let k = if lead == len {
+                    max_each.min(len / 2)
+                } else {
+                    max_each.min(lead.min(trail))
+                };
+                (&self[k..len - k], k)
             }
-        }
+            None => general::strip_both_ends_symmetric(self, pat, max_each),
+        };
+        debug_assert_eq!(len, rest.len() + 2 * k * _pat_len);
         (rest, k)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PeelExt, Sides};
+    use super::{general, Pat, PeelExt, Sides};
 
     #[test]
     fn counts_trailing_repeats() {
@@ -778,6 +1065,161 @@ mod tests {
             // lockstep can never out-peel the greedy end on either side
             let (_, g) = s.strip_both_ends('!', usize::MAX);
             assert!(k <= g.left.min(g.right), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn both_ends_str_patterns() {
+        // `&str` patterns are where overlap and receipts interact most:
+        // one layer of "ab" off `"abab"` from each end consumes everything
+        assert_eq!("abXab".strip_both_ends("ab", usize::MAX), ("X", Sides::new(1, 1)));
+        assert_eq!("abab".strip_both_ends("ab", usize::MAX), ("", Sides::new(1, 1)));
+        assert_eq!("abab".strip_both_ends_symmetric("ab", usize::MAX), ("", 1));
+        // left refuses ("aa" != "ab"); the right end proceeds alone
+        assert_eq!("aab".strip_both_ends("ab", usize::MAX), ("a", Sides::new(0, 1)));
+        // a single layer from the left end eats the whole string
+        assert_eq!("!!".strip_both_ends("!!", usize::MAX), ("", Sides::new(1, 0)));
+        // multibyte `&str` patterns
+        assert_eq!("‽x‽".strip_both_ends("‽", usize::MAX), ("x", Sides::new(1, 1)));
+        assert_eq!("‽‽‽".strip_both_ends("‽‽", usize::MAX), ("‽", Sides::new(1, 0)));
+        assert_eq!("‽‽‽‽".strip_both_ends_symmetric("‽‽", usize::MAX), ("", 1));
+        // caps stay per-side for `&str` patterns too
+        assert_eq!("abXab".strip_both_ends("ab", 1), ("X", Sides::new(1, 1)));
+        assert_eq!("ababab".strip_both_ends("ab", 1), ("ab", Sides::new(1, 1)));
+    }
+
+    /// Asserts every method agrees between the byte fast path and the
+    /// one-peel-per-call ladder it replaces.
+    fn agree<P: Pat + Copy>(text: &str, pat: P, label: &str) {
+        assert_eq!(
+            text.trailing_repeats(pat),
+            general::trailing_repeats(text, pat),
+            "trailing_repeats({text:?}, {label})"
+        );
+        assert_eq!(
+            text.leading_repeats(pat),
+            general::leading_repeats(text, pat),
+            "leading_repeats({text:?}, {label})"
+        );
+        for max in [0usize, 1, 2, 3, 7, usize::MAX] {
+            assert_eq!(
+                text.strip_trailing_repeats(pat, max),
+                general::strip_trailing_repeats(text, pat, max),
+                "strip_trailing_repeats({text:?}, {label}, {max})"
+            );
+            assert_eq!(
+                text.strip_leading_repeats(pat, max),
+                general::strip_leading_repeats(text, pat, max),
+                "strip_leading_repeats({text:?}, {label}, {max})"
+            );
+            assert_eq!(
+                text.strip_both_ends(pat, max),
+                general::strip_both_ends(text, pat, max),
+                "strip_both_ends({text:?}, {label}, {max})"
+            );
+            assert_eq!(
+                text.strip_both_ends_symmetric(pat, max),
+                general::strip_both_ends_symmetric(text, pat, max),
+                "strip_both_ends_symmetric({text:?}, {label}, {max})"
+            );
+        }
+        for n in [0usize, 1, 2, 3, 9] {
+            assert_eq!(
+                text.strip_suffix_n(pat, n),
+                general::strip_suffix_n(text, pat, n),
+                "strip_suffix_n({text:?}, {label}, {n})"
+            );
+            assert_eq!(
+                text.strip_prefix_n(pat, n),
+                general::strip_prefix_n(text, pat, n),
+                "strip_prefix_n({text:?}, {label}, {n})"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_paths_agree_with_the_ladder() {
+        // the same exhaustive enumeration the `norm` oracle uses, plus the
+        // single-byte patterns that actually take the byte paths
+        let mut cases = Vec::new();
+        for l in 0..=6 {
+            for r in 0..=6 {
+                let mut s = String::new();
+                s.extend(core::iter::repeat('!').take(l));
+                s.push('x');
+                s.extend(core::iter::repeat('!').take(r));
+                cases.push(s);
+                cases.push("!".repeat(l));
+            }
+        }
+        cases.push(String::new());
+        for text in &cases {
+            agree(text, '!', "'!'");
+            agree(text, "!", "\"!\"");
+            agree(text, "!!", "\"!!\"");
+        }
+        // one-byte ASCII `&str` against the same byte it scans for
+        for text in [".?;,!!!", "!!", "", "!", "!x!!", "‽!!"] {
+            agree(text, "!", "\"!\"");
+            agree(text, '!', "'!'");
+            agree(text, "‽", "\"‽\"");
+            agree(text, ".?;", "\".?;\"");
+        }
+    }
+
+    /// xorshift64* — deterministic, so any failure is reproducible.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn properties_hold_on_random_strings() {
+        const ALPHABET: [char; 8] = ['.', '!', 'a', 'b', '‽', '¡', ' ', 'ß'];
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..2000 {
+            let len = rng.below(24);
+            let mut s = String::new();
+            for _ in 0..len {
+                s.push(ALPHABET[rng.below(ALPHABET.len())]);
+            }
+            // differential: fast path == ladder, on every method
+            agree(&s, '!', "'!'");
+            agree(&s, "!", "\"!\"");
+            agree(&s, "‽", "\"‽\"");
+            agree(&s, "!!", "\"!!\"");
+            agree(&s, "ß", "\"ß\"");
+
+            // byte conservation, for both both-ends flavours and every cap
+            for max_each in [0usize, 1, 2, 5, usize::MAX] {
+                let (rest, sides) = s.strip_both_ends('!', max_each);
+                assert_eq!(s.len(), rest.len() + sides.total(), "{s:?} cap={max_each}");
+                let (rest, k) = s.strip_both_ends_symmetric('!', max_each);
+                assert_eq!(s.len(), rest.len() + 2 * k, "{s:?} cap={max_each}");
+            }
+
+            // a full strip leaves nothing peelable behind (idempotence)
+            let (rest, _) = s.strip_trailing_repeats('!', usize::MAX);
+            assert_eq!(rest.trailing_repeats('!'), 0, "{s:?}");
+            let (rest, _) = s.strip_leading_repeats('!', usize::MAX);
+            assert_eq!(rest.leading_repeats('!'), 0, "{s:?}");
+            // exact-n strips and counted strips agree with each other
+            let n = s.trailing_repeats('!');
+            if n > 0 {
+                assert!(s.strip_suffix_n('!', n).is_some(), "{s:?}");
+                assert!(s.strip_suffix_n('!', n + 1).is_none(), "{s:?}");
+            }
         }
     }
 }

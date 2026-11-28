@@ -1,11 +1,12 @@
 [package]
 name = "repeel"
-version = "0.3.0" # 0.x convention: y bump = breaking; `strip_both_ends` now returns `Sides`
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.65" # only the test suite needs `let ... else`; the library itself is far more conservative
 description = "Count and strip repeated suffixes and prefixes: strip_suffix_n, trailing_repeats and friends."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
+exclude = [".github/", ".atomcode/"] # CI config and agent state are not part of the crate
 repository = "https://github.com/0xA672/repeel"
 categories = ["text-processing", "no-std"]
 keywords = ["strip", "suffix", "prefix", "trim", "repeat"]
