@@ -12,6 +12,8 @@
 //! | count how many are there          | —                  | [`PeelExt::trailing_repeats`] |
 //! | strip up to *n*, get a receipt    | —                  | [`PeelExt::strip_trailing_repeats`] |
 //! | strip exactly *n* or fail         | —                  | [`PeelExt::strip_suffix_n`] |
+//! | peel both ends hand-over-hand, per-side receipt | — | [`PeelExt::strip_both_ends`] |
+//! | peel both ends in lockstep (same k each side)   | — | [`PeelExt::strip_both_ends_symmetric`] |
 //!
 //! # Motivating example
 //!
@@ -31,6 +33,46 @@
 //! assert_eq!(norm(".?;,!!" ), (".?;,!", false));
 //! assert_eq!(norm(".?;,!"), (".?;,", true));
 //! ```
+//!
+//! # Stripping from both ends
+//!
+//! "Peel a pattern off both ends" sounds like one operation but is three,
+//! and they disagree exactly when the two sides cannot peel equally. Take
+//! `"!!!"` and strip `'!'` from both ends, as much as possible:
+//!
+//! ```
+//! use repeel::PeelExt;
+//!
+//! let s = "!!!";
+//!
+//! // hand-over-hand: one layer per side per round; the left end wins the
+//! // final layer when the middle runs out.
+//! assert_eq!(s.strip_both_ends('!', usize::MAX), ("", 2, 1));
+//!
+//! // strict lockstep: a round counts only if BOTH ends peel, otherwise it
+//! // is rolled back — the middle `!` survives.
+//! assert_eq!(s.strip_both_ends_symmetric('!', usize::MAX), ("!", 1));
+//!
+//! // the third answer is the order std's own `trim_matches` uses:
+//! // saturate one end first, then the other. Already expressible with
+//! // 0.1.0 primitives — `!` is not a byte, so `trim_matches` would
+//! // panic here; do it explicitly instead:
+//! let (after_left, _) = s.strip_leading_repeats('!', usize::MAX);
+//! let (rest, _) = after_left.strip_trailing_repeats('!', usize::MAX);
+//! assert_eq!(rest, "");
+//! ```
+//!
+//! Pick by shape, not by taste:
+//!
+//! * The ends **must match** (quotes, brackets, "wrapped in `pat`") →
+//!   [`PeelExt::strip_both_ends_symmetric`]. It refuses lopsided input
+//!   outright (`k = 0`) instead of peeling an unbalanced half.
+//! * You want to **eat as much as possible, fairly** (padding or frame
+//!   markers on both edges) → [`PeelExt::strip_both_ends`]. Neither side
+//!   hogs the middle until one genuinely runs dry.
+//! * You genuinely want **one side to dominate** → compose
+//!   [`PeelExt::strip_prefix_n`] and [`PeelExt::strip_suffix_n`]
+//!   yourself, exactly as [`str::trim_matches`] does internally.
 //!
 //! # Semantics
 //!
@@ -53,6 +95,14 @@
 //!
 //! * All methods are total: no panics, no allocations, everything borrows
 //!   (`&str` in, `&str` out).
+//! * Both-ends methods cap each side independently via `max_each`; the
+//!   tie-break is "left peels first", so on `"!!!"` the left end gets the
+//!   final layer. Refusals are permanent — stripping only shortens the
+//!   string, so once an end refuses, the other continues alone up to its
+//!   own cap.
+//! * [`PeelExt::strip_both_ends_symmetric`] rolls back any round where the
+//!   right end refuses after the left one peeled. That rollback *is* the
+//!   lockstep guarantee, not a failure mode.
 //!
 //! # Patterns
 //!
@@ -71,6 +121,7 @@ mod sealed {
     pub trait Sealed {}
     impl Sealed for char {}
     impl Sealed for &str {}
+    impl Sealed for str {}
 }
 
 /// An exact-match pattern accepted by the [`PeelExt`] methods.
@@ -118,7 +169,7 @@ impl<'p> Pat for &'p str {
 ///
 /// See the [crate docs](crate) for the exact semantics: overlapping
 /// patterns, empty patterns, and the guarantee that nothing here panics.
-pub trait PeelExt {
+pub trait PeelExt: sealed::Sealed {
     /// Counts how many times `pat` occurs in a row at the **end** of `self`,
     /// i.e. how many consecutive [`str::strip_suffix`] calls would succeed.
     ///
@@ -218,6 +269,57 @@ pub trait PeelExt {
     /// assert_eq!("!!abc".strip_prefix_n('!', 3), None);
     /// ```
     fn strip_prefix_n<P: Pat>(&self, pat: P, n: usize) -> Option<&str>;
+
+    /// Peels `pat` off **both ends** of `self`, hand-over-hand: each round
+    /// takes one layer from the left end, then one from the right end, and
+    /// stops when an end refuses or either side has reached `max_each`.
+    ///
+    /// Returns `(rest, left, right)` — strips performed on each end.
+    /// See [Stripping from both ends](crate#stripping-from-both-ends) for
+    /// the three-way comparison against
+    /// [`PeelExt::strip_both_ends_symmetric`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use repeel::PeelExt;
+    ///
+    /// // five layers split hand-over-hand: left wins the odd one
+    /// assert_eq!("!!!!!".strip_both_ends('!', usize::MAX), ("", 3, 2));
+    ///
+    /// // a refusing end lets the other keep going alone
+    /// assert_eq!("!xx!!!".strip_both_ends('!', usize::MAX), ("xx", 1, 3));
+    ///
+    /// // caps are per-side
+    /// assert_eq!("!!!!!".strip_both_ends('!', 2), ("!", 2, 2));
+    /// ```
+    fn strip_both_ends<P: Pat>(&self, pat: P, max_each: usize) -> (&str, usize, usize);
+
+    /// Peels the **same number** of layers from each end: a round counts
+    /// only if *both* ends succeed, otherwise the whole round is rolled
+    /// back. Returns `(rest, k)` — `k` layers removed from *each* side
+    /// (`2 * k` in total), `rest` the untouched middle.
+    ///
+    /// Deliberately strict: on `"!!!"` it removes one layer per side and
+    /// leaves the middle `!` alone, because two layers per side would need
+    /// four `!` and the string only has three.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use repeel::PeelExt;
+    ///
+    /// // unwrapping a quoted string — `k` is layers per side
+    /// assert_eq!("''hi''".strip_both_ends_symmetric('\'', usize::MAX), ("hi", 2));
+    ///
+    /// // strict about odd middles
+    /// assert_eq!("!!!".strip_both_ends_symmetric('!', usize::MAX), ("!", 1));
+    /// assert_eq!("!!!!".strip_both_ends_symmetric('!', usize::MAX), ("", 2));
+    ///
+    /// // an unbalanced wrapper is refused entirely (k = 0)
+    /// assert_eq!("!hi".strip_both_ends_symmetric('!', usize::MAX), ("!hi", 0));
+    /// ```
+    fn strip_both_ends_symmetric<P: Pat>(&self, pat: P, max_each: usize) -> (&str, usize);
 }
 
 impl PeelExt for str {
@@ -259,7 +361,10 @@ impl PeelExt for str {
         }
         let mut rest = self;
         for _ in 0..n {
-            rest = pat.cut_suffix(rest)?;
+            rest = match pat.cut_suffix(rest) {
+                Some(stripped) => stripped,
+                None => return None,
+            };
         }
         Some(rest)
     }
@@ -301,9 +406,60 @@ impl PeelExt for str {
         }
         let mut rest = self;
         for _ in 0..n {
-            rest = pat.cut_prefix(rest)?;
+            rest = match pat.cut_prefix(rest) {
+                Some(stripped) => stripped,
+                None => return None,
+            };
         }
         Some(rest)
+    }
+
+    fn strip_both_ends<P: Pat>(&self, pat: P, max_each: usize) -> (&str, usize, usize) {
+        if pat.pat_len() == 0 {
+            return (self, 0, 0); // an empty pattern would match forever
+        }
+        let (mut rest, mut left, mut right) = (self, 0, 0);
+        loop {
+            let mut progressed = false;
+            if left < max_each {
+                if let Some(next) = pat.cut_prefix(rest) {
+                    rest = next;
+                    left += 1;
+                    progressed = true;
+                }
+            }
+            if right < max_each {
+                if let Some(next) = pat.cut_suffix(rest) {
+                    rest = next;
+                    right += 1;
+                    progressed = true;
+                }
+            }
+            if !progressed || (left >= max_each && right >= max_each) {
+                break;
+            }
+        }
+        (rest, left, right)
+    }
+
+    fn strip_both_ends_symmetric<P: Pat>(&self, pat: P, max_each: usize) -> (&str, usize) {
+        if pat.pat_len() == 0 {
+            return (self, 0);
+        }
+        let mut rest = self;
+        let mut k = 0;
+        while k < max_each {
+            // a round counts only if BOTH ends peel; `and_then` rolls the
+            // round back when the right end refuses after the left ate
+            match pat.cut_prefix(rest).and_then(|mid| pat.cut_suffix(mid)) {
+                Some(next) => {
+                    rest = next;
+                    k += 1;
+                }
+                None => break,
+            }
+        }
+        (rest, k)
     }
 }
 
@@ -357,6 +513,11 @@ mod tests {
         assert_eq!(".?;,!!".strip_suffix_n('!', 0), Some(".?;,!!"));
         assert_eq!("!!!ab".strip_prefix_n('!', 3), Some("ab"));
         assert_eq!("!!ab".strip_prefix_n('!', 3), None);
+        assert_eq!("!!ab".strip_prefix_n('!', 2), Some("ab"));
+        assert_eq!(".?,!!".strip_suffix_n('!', 2), Some(".?,"));
+        // n beyond the repeat count must still fail, not stop short
+        assert_eq!(".?,!!!".strip_suffix_n('!', 4), None);
+        assert_eq!("!!!ab".strip_prefix_n('!', 4), None);
     }
 
     #[test]
@@ -428,5 +589,79 @@ mod tests {
         assert_eq!(norm(".?;,!!!"), (".?;,!", true));
         assert_eq!(norm(".?;,!!"), (".?;,!", false));
         assert_eq!(norm(".?;,!"), (".?;,", true));
+    }
+    #[test]
+    fn both_ends_hand_over_hand() {
+        assert_eq!("!!!!!".strip_both_ends('!', usize::MAX), ("", 3, 2));
+        assert_eq!("!!!!".strip_both_ends('!', usize::MAX), ("", 2, 2));
+        assert_eq!("!!!".strip_both_ends('!', usize::MAX), ("", 2, 1));
+        assert_eq!("!".strip_both_ends('!', usize::MAX), ("", 1, 0));
+        assert_eq!("".strip_both_ends('!', usize::MAX), ("", 0, 0));
+        // caps are per-side
+        assert_eq!("!!!!!".strip_both_ends('!', 2), ("!", 2, 2));
+        assert_eq!("!!!x!".strip_both_ends('!', 2), ("!x", 2, 1));
+        assert_eq!("!!!x!".strip_both_ends('!', 1), ("!!x", 1, 1));
+        // refusals are permanent; the other end keeps going alone
+        assert_eq!("!xx!!!".strip_both_ends('!', usize::MAX), ("xx", 1, 3));
+    }
+
+    #[test]
+    fn both_ends_symmetric_lockstep() {
+        assert_eq!("''hi''".strip_both_ends_symmetric('\'', usize::MAX), ("hi", 2));
+        assert_eq!("!!!!".strip_both_ends_symmetric('!', usize::MAX), ("", 2));
+        assert_eq!("!!!".strip_both_ends_symmetric('!', usize::MAX), ("!", 1));
+        assert_eq!("!!!!!".strip_both_ends_symmetric('!', 2), ("!", 2));
+        assert_eq!("!hi".strip_both_ends_symmetric('!', usize::MAX), ("!hi", 0));
+        assert_eq!("!hi!!".strip_both_ends_symmetric('!', usize::MAX), ("hi!", 1));
+        assert_eq!("".strip_both_ends_symmetric('!', 5), ("", 0));
+    }
+
+    #[test]
+    fn both_ends_edge_cases() {
+        // max_each = 0 is the identity
+        assert_eq!("!!!".strip_both_ends('!', 0), ("!!!", 0, 0));
+        assert_eq!("!!!".strip_both_ends_symmetric('!', 0), ("!!!", 0));
+        // an empty pattern never repeats (same rule as 0.1.0)
+        for s in ["", "!", "hi"] {
+            assert_eq!(s.strip_both_ends("", 5), (s, 0, 0));
+            assert_eq!(s.strip_both_ends_symmetric("", 5), (s, 0));
+        }
+    }
+
+    #[test]
+    fn both_ends_multibyte() {
+        assert_eq!("‽x‽".strip_both_ends('‽', usize::MAX), ("x", 1, 1));
+        assert_eq!("‽‽".strip_both_ends('‽', usize::MAX), ("", 1, 1));
+        assert_eq!("‽".strip_both_ends('‽', usize::MAX), ("", 1, 0));
+        // the classic divergence, multibyte edition: lockstep refuses,
+        // hand-over-hand eats it from the left
+        assert_eq!("‽".strip_both_ends_symmetric('‽', usize::MAX), ("‽", 0));
+        assert_eq!("‽‽‽".strip_both_ends_symmetric('‽', usize::MAX), ("‽", 1));
+    }
+
+    #[test]
+    fn both_ends_invariants() {
+        let mut cases = Vec::new();
+        for l in 0..=4 {
+            for r in 0..=4 {
+                for mid in ["", "x", "xx", "!x", "x!"] {
+                    let mut s = String::new();
+                    s.extend(core::iter::repeat('!').take(l));
+                    s.push_str(mid);
+                    s.extend(core::iter::repeat('!').take(r));
+                    cases.push(s);
+                }
+            }
+        }
+        for s in &cases {
+            let orig = s.len();
+            let (rest, l, r) = s.strip_both_ends('!', usize::MAX);
+            assert_eq!(orig, rest.len() + (l + r) * '!'.len_utf8(), "{s:?}");
+            let (rest2, k) = s.strip_both_ends_symmetric('!', usize::MAX);
+            assert_eq!(orig, rest2.len() + 2 * k * '!'.len_utf8(), "{s:?}");
+            // lockstep can never out-peel the greedy end on either side
+            let (_, gl, gr) = s.strip_both_ends('!', usize::MAX);
+            assert!(k <= gl.min(gr), "{s:?}");
+        }
     }
 }
