@@ -1,6 +1,6 @@
 [package]
 name = "repeel"
-version = "0.2.0"   # additive feature bump
+version = "0.3.0" # 0.x convention: y bump = breaking; `strip_both_ends` now returns `Sides`
 edition = "2021"
 rust-version = "1.65" # only the test suite needs `let ... else`; the library itself is far more conservative
 description = "Count and strip repeated suffixes and prefixes: strip_suffix_n, trailing_repeats and friends."

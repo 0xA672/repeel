@@ -5,7 +5,9 @@ fills the gap between the two — **counted peeling**:
 - `trailing_repeats(pat)` — how many repetitions sit at the end?
 - `strip_trailing_repeats(pat, max)` — peel up to `max`, get `(rest, removed)`.
 - `strip_suffix_n(pat, n)` — peel exactly `n` layers, or get `None`.
-…plus the `leading_` / `strip_prefix_n` mirrors for the other end.
+- `strip_both_ends(pat, max_each)` — hand-over-hand both ends, get `(rest, Sides { left, right })`.
+- `strip_both_ends_symmetric(pat, max_each)` — lockstep both ends, get `(rest, k)`.
+…plus the `leading_` mirrors for the other end.
 Patterns are either `char` (`'!'`) or `&str` (`"‽‽"`); multibyte is fully
 supported.
 ## Example
@@ -23,8 +25,11 @@ assert_eq!(norm(".?;,!"), (".?;,", true));
 ```
 ## Semantics
 - One "repeat" = one more successful `strip_suffix` / `strip_prefix`.
-  Patterns may overlap themselves: `"!!!".trailing_repeats("!!")` is `1`.
+  Patterns may overlap themselves: `"!!!"`.trailing_repeats("!!") is `1`.
 - An empty pattern matches infinitely often, so it never counts as a repeat.
+- Both-ends methods: hand-over-hand (`strip_both_ends`) wins the odd layer
+  to the left; lockstep (`strip_both_ends_symmetric`) rolls back any round
+  where one side refuses. Receipts are `Sides` values, not tuples.
 - No panics, no allocations, no `unsafe`; `no_std`, zero dependencies.
 - MSRV 1.65 (only the tests use `let ... else`).
 License: MIT OR Apache-2.0.
