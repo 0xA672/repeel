@@ -6,6 +6,7 @@ rust-version = "1.65" # only the test suite needs `let ... else`; the library it
 description = "Count and strip repeated suffixes and prefixes: strip_suffix_n, trailing_repeats and friends."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/0xA672/repeel"
 categories = ["text-processing", "no-std"]
 keywords = ["strip", "suffix", "prefix", "trim", "repeat"]
 
